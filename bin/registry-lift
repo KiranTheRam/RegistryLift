@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+DEFAULT_REGISTRY="${REGISTRY_LIFT_REGISTRY:-localhost:5000}"
+DEFAULT_PI_PLATFORM="linux/arm64"
+DEFAULT_SERVER_PLATFORM="linux/amd64"
+DEFAULT_BUILD_NETWORK="${REGISTRY_LIFT_BUILD_NETWORK:-host}"
+
+color() {
+  local code="$1"
+  shift
+  printf '\033[%sm%s\033[0m\n' "$code" "$*"
+}
+
+info() {
+  color "1;34" "[info] $*"
+}
+
+warn() {
+  color "1;33" "[warn] $*"
+}
+
+error() {
+  color "1;31" "[error] $*" >&2
+}
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [options]
+
+Interactive Docker build-and-push helper for a local registry.
+
+Options:
+  --registry HOST:PORT   Override the registry host (default: $DEFAULT_REGISTRY)
+  --dockerfile PATH      Preselect Dockerfile path
+  --image NAME           Preselect image name
+  --tag TAG              Preselect image tag
+  --platform VALUE       Preselect build platform (for example linux/arm64)
+  --network VALUE        Docker build network mode (default: $DEFAULT_BUILD_NETWORK)
+  --context PATH         Override docker build context (default: current directory)
+  --yes                  Skip final confirmation
+  --help                 Show this help
+
+Environment:
+  REGISTRY_LIFT_REGISTRY Default registry host override
+  REGISTRY_LIFT_BUILD_NETWORK Default build network override
+EOF
+}
+
+require_command() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || {
+    error "Missing required command: $cmd"
+    exit 1
+  }
+}
+
+sanitize_image_name() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  raw="$(printf '%s' "$raw" | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//; s/--+/-/g')"
+  if [[ -z "$raw" ]]; then
+    raw="app"
+  fi
+  printf '%s' "$raw"
+}
+
+choose_dockerfile() {
+  local dockerfiles=()
+  mapfile -t dockerfiles < <(find "$BUILD_CONTEXT" -maxdepth 2 -type f \( -name 'Dockerfile' -o -name '*.Dockerfile' \) | sort)
+
+  if [[ -n "$DOCKERFILE_PATH" ]]; then
+    if [[ ! -f "$DOCKERFILE_PATH" ]]; then
+      error "Dockerfile not found: $DOCKERFILE_PATH"
+      exit 1
+    fi
+    return
+  fi
+
+  case "${#dockerfiles[@]}" in
+    0)
+      error "No Dockerfile found under $BUILD_CONTEXT"
+      exit 1
+      ;;
+    1)
+      DOCKERFILE_PATH="${dockerfiles[0]}"
+      ;;
+    *)
+      info "Choose a Dockerfile"
+      select chosen in "${dockerfiles[@]}" "Cancel"; do
+        case "$chosen" in
+          "")
+            warn "Select a valid option."
+            ;;
+          "Cancel")
+            exit 1
+            ;;
+          *)
+            DOCKERFILE_PATH="$chosen"
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+}
+
+choose_platform() {
+  if [[ -n "$PLATFORM" ]]; then
+    return
+  fi
+
+  info "Select the build target"
+  select selected in \
+    "Raspberry Pi 64-bit ($DEFAULT_PI_PLATFORM)" \
+    "Linux server x86_64 ($DEFAULT_SERVER_PLATFORM)" \
+    "Custom platform" \
+    "Cancel"; do
+    case "$selected" in
+      "Raspberry Pi 64-bit ($DEFAULT_PI_PLATFORM)")
+        PLATFORM="$DEFAULT_PI_PLATFORM"
+        break
+        ;;
+      "Linux server x86_64 ($DEFAULT_SERVER_PLATFORM)")
+        PLATFORM="$DEFAULT_SERVER_PLATFORM"
+        break
+        ;;
+      "Custom platform")
+        read -r -p "Enter Docker platform value: " PLATFORM
+        if [[ -n "$PLATFORM" ]]; then
+          break
+        fi
+        warn "Platform cannot be empty."
+        ;;
+      "Cancel")
+        exit 1
+        ;;
+      *)
+        warn "Select a valid option."
+        ;;
+    esac
+  done
+}
+
+prompt_with_default() {
+  local label="$1"
+  local default_value="$2"
+  local answer
+  read -r -p "$label [$default_value]: " answer
+  if [[ -z "$answer" ]]; then
+    printf '%s' "$default_value"
+  else
+    printf '%s' "$answer"
+  fi
+}
+
+check_registry_reachability() {
+  local registry_host
+  registry_host="${REGISTRY%:*}"
+
+  if ! curl -fsS "http://$REGISTRY/v2/" >/dev/null 2>&1; then
+    warn "Registry $REGISTRY is not responding to HTTP /v2/ right now."
+    warn "The push step will fail unless the registry becomes reachable."
+  fi
+
+  if ! docker info 2>/dev/null | grep -Fq "$registry_host"; then
+    warn "Docker does not appear to be configured for insecure registry access to $REGISTRY."
+    warn "If pushes fail with 'HTTP response to HTTPS client', add \"$REGISTRY\" to Docker's insecure registries."
+  fi
+}
+
+confirm_summary() {
+  cat <<EOF
+
+Build summary
+  Context:     $BUILD_CONTEXT
+  Dockerfile:  $DOCKERFILE_PATH
+  Platform:    $PLATFORM
+  Registry:    $REGISTRY
+  Image:       $IMAGE_NAME
+  Tag:         $IMAGE_TAG
+  Network:     $BUILD_NETWORK
+  Full ref:    $FULL_IMAGE_REF
+EOF
+
+  if [[ "$AUTO_YES" == "true" ]]; then
+    return
+  fi
+
+  local answer
+  read -r -p "Continue with build and push? [y/N]: " answer
+  case "$answer" in
+    y|Y|yes|YES)
+      ;;
+    *)
+      info "Cancelled."
+      exit 0
+      ;;
+  esac
+}
+
+run_build() {
+  info "Preparing buildx builder"
+  docker buildx inspect default >/dev/null 2>&1 || docker buildx create --use --name default >/dev/null
+  docker buildx inspect --bootstrap >/dev/null
+
+  info "Starting docker buildx build --push"
+  docker buildx build \
+    --platform "$PLATFORM" \
+    --file "$DOCKERFILE_PATH" \
+    --tag "$FULL_IMAGE_REF" \
+    --network "$BUILD_NETWORK" \
+    --push \
+    --progress=plain \
+    "$BUILD_CONTEXT"
+
+  info "Build and push completed: $FULL_IMAGE_REF"
+}
+
+REGISTRY="$DEFAULT_REGISTRY"
+DOCKERFILE_PATH=""
+IMAGE_NAME=""
+IMAGE_TAG=""
+PLATFORM=""
+BUILD_NETWORK="$DEFAULT_BUILD_NETWORK"
+BUILD_CONTEXT="$PWD"
+AUTO_YES="false"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --registry)
+      REGISTRY="$2"
+      shift 2
+      ;;
+    --dockerfile)
+      DOCKERFILE_PATH="$2"
+      shift 2
+      ;;
+    --image)
+      IMAGE_NAME="$2"
+      shift 2
+      ;;
+    --tag)
+      IMAGE_TAG="$2"
+      shift 2
+      ;;
+    --platform)
+      PLATFORM="$2"
+      shift 2
+      ;;
+    --network)
+      BUILD_NETWORK="$2"
+      shift 2
+      ;;
+    --context)
+      BUILD_CONTEXT="$2"
+      shift 2
+      ;;
+    --yes)
+      AUTO_YES="true"
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      error "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+require_command docker
+require_command curl
+require_command find
+require_command sed
+
+if [[ ! -d "$BUILD_CONTEXT" ]]; then
+  error "Build context directory not found: $BUILD_CONTEXT"
+  exit 1
+fi
+
+choose_dockerfile
+choose_platform
+check_registry_reachability
+
+repo_name="$(basename "$BUILD_CONTEXT")"
+default_image_name="$(sanitize_image_name "$repo_name")"
+default_tag="${IMAGE_TAG:-latest}"
+
+if [[ -z "$IMAGE_NAME" ]]; then
+  IMAGE_NAME="$(prompt_with_default "Image name" "$default_image_name")"
+fi
+IMAGE_NAME="$(sanitize_image_name "$IMAGE_NAME")"
+
+if [[ -z "$IMAGE_TAG" ]]; then
+  IMAGE_TAG="$(prompt_with_default "Tag" "$default_tag")"
+fi
+
+REGISTRY="$(prompt_with_default "Registry host:port" "$REGISTRY")"
+FULL_IMAGE_REF="$REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
+
+confirm_summary
+run_build
