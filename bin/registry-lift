@@ -286,7 +286,6 @@ fi
 
 choose_dockerfile
 choose_platform
-check_registry_reachability
 
 repo_name="$(basename "$BUILD_CONTEXT")"
 default_image_name="$(sanitize_image_name "$repo_name")"
@@ -304,5 +303,6 @@ fi
 REGISTRY="$(prompt_with_default "Registry host:port" "$REGISTRY")"
 FULL_IMAGE_REF="$REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
 
+check_registry_reachability
 confirm_summary
 run_build
